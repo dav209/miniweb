@@ -1,0 +1,145 @@
+#pragma once
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <string.h>
+#include <errno.h>
+#include <stdint.h>
+#include <sched.h>
+
+// ===== P0-3：最小 HTTP 响应 =====
+// 现在还不解析请求，收到任何数据都回一个固定 200。目的有两个：
+//   1) 让 wrk / ab 能正常压测（echo 模式下 HTTP 客户端会解析失败，压不出数字）
+//   2) 让简历上“支持 HTTP 请求/响应”这句话是真的
+// 真正的请求解析（请求行 / 头部 / body / keep-alive）是下一步 P1-2，做完再改这里。
+static const char kHttpResponse[] =
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: text/plain\r\n"
+    "Content-Length: 13\r\n"          // "Hello MiniWeb" = 5 + 1 + 7 = 13
+    "Connection: keep-alive\r\n"
+    "\r\n"
+    "Hello MiniWeb";
+
+class SubReactor {
+private:
+    int epfd;
+    int event_fd;
+
+    // ===== P0-2：把 len 字节完整写出去 =====
+    // 原来的写法是 send(fd, buf, n, 0)，两个问题：
+    //   1) 非阻塞 socket 上 send 可能只写出去一部分（partial write），剩下部分直接丢了
+    //   2) 对端已关闭时 send 会触发 SIGPIPE，默认行为是杀掉整个进程（压测时必踩）
+    // 这里用 MSG_NOSIGNAL 关掉 SIGPIPE，并循环写到写完。
+    // 局限：对端读得极慢时这里会空转重试；P1-1 会改成“写缓冲 + EPOLLOUT 事件驱动”。
+    bool send_all(int fd, const char* data, size_t len) {
+        size_t sent = 0;
+        while (sent < len) {
+            ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+            if (n > 0) {
+                sent += static_cast<size_t>(n);
+                continue;
+            }
+            if (n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                sched_yield();
+                continue;
+            }
+            return false;   // 连接已断或出错
+        }
+        return true;
+    }
+
+public:
+    SubReactor() {
+        epfd = epoll_create1(0);
+        event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.data.fd = event_fd;
+        ev.events = EPOLLIN;
+        epoll_ctl(epfd, EPOLL_CTL_ADD, event_fd, &ev);
+    }
+
+    ~SubReactor() {
+        if (event_fd >= 0) close(event_fd);
+        if (epfd >= 0) close(epfd);
+    }
+
+    void add_client(int client_fd) {
+        struct epoll_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.data.fd = client_fd;
+        ev.events = EPOLLIN | EPOLLET | EPOLLRDHUP;
+        if (epoll_ctl(epfd, EPOLL_CTL_ADD, client_fd, &ev) == -1) {
+            perror("epoll_ctl ADD client");
+            close(client_fd);
+            return;
+        }
+        // 注意：主线程调用 epoll_ctl 本身就会唤醒正在 epoll_wait 的本线程，
+        // 所以这次 eventfd 写入目前是冗余的（面试被问“为什么用 eventfd”会答不上）。
+        // P1-3 接入线程池后，eventfd 会改成“跨线程投递发送任务”的正确用法。
+        uint64_t one = 1;
+        ssize_t w = write(event_fd, &one, sizeof(one));
+        (void)w;
+    }
+
+    void loop() {
+        struct epoll_event events[1024];
+        while (true) {
+            int nfds = epoll_wait(epfd, events, 1024, -1);
+            if (nfds == -1) {
+                if (errno == EINTR) continue;
+                perror("epoll_wait");
+                break;
+            }
+            for (int i = 0; i < nfds; ++i) {
+                int fd = events[i].data.fd;
+                const uint32_t ev = events[i].events;
+
+                if (fd == event_fd) {
+                    uint64_t val;
+                    ssize_t r = read(event_fd, &val, sizeof(val));
+                    (void)r;
+                    continue;
+                }
+
+                // 错误 / 完全挂断：回收 fd，避免泄漏
+                if (ev & EPOLLERR) {
+                    close(fd);
+                    continue;
+                }
+                if ((ev & EPOLLHUP) && !(ev & EPOLLIN)) {
+                    close(fd);
+                    continue;
+                }
+                if (!(ev & EPOLLIN)) continue;
+
+                char buf[4096];
+                bool alive = true;
+                // ET 模式：必须一直 recv 到 EAGAIN，否则剩下的数据不会再触发事件
+                while (true) {
+                    ssize_t n = recv(fd, buf, sizeof(buf), 0);
+                    if (n > 0) {
+                        // TODO(P1-2)：这里接 HttpParser 解析请求，替换固定响应
+                        // TODO(P1-3)：耗时业务处理交给 ThreadPool，避免阻塞 IO 线程
+                        if (!send_all(fd, kHttpResponse, sizeof(kHttpResponse) - 1)) {
+                            alive = false;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (n == 0) {                 // 对端关闭
+                        alive = false;
+                        break;
+                    }
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;  // 读干净了
+                    if (errno == EINTR) continue;
+                    alive = false;
+                    break;
+                }
+                if (!alive) close(fd);
+            }
+        }
+    }
+};

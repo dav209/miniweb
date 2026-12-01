@@ -1,0 +1,31 @@
+# ---- 构建产物 ----
+build/
+cmake-build-*/
+*.o
+*.obj
+
+# ---- 本项目可执行文件 ----
+main_reactor
+
+# ---- 课程实验编出来的二进制（不要提交）----
+app
+loop
+echo_server
+echo_client
+echo-client
+epoll_server
+epoll_server_cpp
+file_server
+backlog_test
+no_reuse
+byte_order
+
+# ---- 测试数据 / 日志 / 备份 ----
+bigfile
+received_file
+*.log
+*.bak
+
+# ---- 编辑器临时文件 ----
+*.swp
+*~
