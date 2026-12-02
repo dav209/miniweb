@@ -32,3 +32,5 @@ received_file
 
 # 备份文件变体（.bak/.bak2/.bak_1201 等）
 *.bak*
+
+*.bak*
