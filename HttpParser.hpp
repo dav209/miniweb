@@ -23,8 +23,10 @@ struct HttpRequest {
 //   2) 一次性查找要么反复扫描整个缓冲（O(n^2)），要么只能在"刚好读全"时才能处理；
 //   3) 状态机按字节推进：已解析的字节不再回看，吃多少算多少，不够就停，
 //      下次数据到了从断点继续，天然同时解决半包和粘包。
-// 当前支持子集（T2 范围，README 里写明边界）：
-//   - 方法 GET/POST；HTTP/1.0 与 HTTP/1.1；Content-Length；Connection: keep-alive/close；
+// 当前支持子集（T2/T3 范围，README 里写明边界）：
+//   - 方法 GET/POST/HEAD（支持），PUT/DELETE（解析但是 405 + Allow）；
+//   - HTTP/1.0 与 HTTP/1.1；Content-Length；Connection: keep-alive/close；
+//   - Content-Length 在解析头部时立刻检查，超过 8MB 当场 413（不等 body 到齐）；
 //   - 不支持 Transfer-Encoding: chunked（返回 501，避免和 Content-Length 混用造成请求走私）；
 //   - 限制：请求行 ≤ 8KB、头部总长 ≤ 16KB、body ≤ 8MB（超了返回 413）。
 class HttpParser {
@@ -95,6 +97,9 @@ public:
     }
 
     const HttpRequest& request() const { return req_; }
+
+    // 取出解析结果（move，避免大 body 拷贝）；取出后调用方必须 reset() 才能解析下一个请求
+    HttpRequest take_request() { return std::move(req_); }
 
     int error_status() const {
         switch (error_) {
@@ -167,7 +172,11 @@ private:
         method_ = line_.substr(0, sp1);
         target_ = line_.substr(sp1 + 1, sp2 - sp1 - 1);
         version_ = line_.substr(sp2 + 1);
-        if (method_ != "GET" && method_ != "POST") { set_error(Error::kNotImplemented); return false; }
+        if (method_ != "GET" && method_ != "POST" && method_ != "HEAD" &&
+            method_ != "PUT" && method_ != "DELETE") {
+            set_error(Error::kNotImplemented);   // 未知方法 → 501（已知但不支持的 PUT/DELETE 走 405，见路由）
+            return false;
+        }
         if (target_.empty() || target_[0] != '/') { set_error(Error::kBadRequest); return false; }
         if (version_ == "HTTP/1.1") {
             keep_alive_ = true;

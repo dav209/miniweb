@@ -4,43 +4,59 @@
 
 #include <chrono>
 #include <cstdint>
+#include <deque>
+#include <memory>
 
 #include "Buffer.hpp"
 #include "HttpParser.hpp"
 
-// ===== 每条 TCP 连接的状态 =====
-// T0 时代"连接"只存在于 fd 和函数栈上的 buf 里，回答不了这些问题：
-//   - 这条连接还有多少数据没发出去？        → wbuf
-//   - 它现在有没有在监听 EPOLLOUT？          → want_write（避免重复 MOD）
-//   - 它多久没动静了？（T4 定时器要用）      → last_active_ms
-//   - 请求是不是只到了一半？                 → parser（增量状态机）
-//   - 对端关了写端、但我的响应还没发完？      → peer_closed（P1：发完再关）
-//   - 这个响应发完要不要关连接？              → close_after_flush
-// 把 Conn* 挂到 epoll_event.data.ptr 上，事件到达时直接拿到对象，不必再按 fd 查表。
+// 前置声明：Conn 里只存 SubReactor*（worker 线程靠它把响应投递回宿主 IO 线程），
+// 定义在 SubReactor.hpp 里，避免头文件互相包含。
+class SubReactor;
+
+// ===== 每条 TCP 连接的状态（T3：shared_ptr 管理生命周期）=====
+// 为什么从 unique_ptr 改成 shared_ptr：
+//   T3 起 worker 线程会持有一次"业务任务"（shared_ptr<Conn> + 请求），
+//   如果还是 unique_ptr + 裸指针，IO 线程 close 连接后 worker 手里的 Conn* 立刻悬空（UAF）。
+//   改成 shared_ptr 后：连接关闭 = IO 线程标记 closed + 摘 epoll + close(fd) + 从连接表摘除，
+//   但对象（和 shared_ptr 计数）保留到最后一个 worker 任务释放为止——worker 的后续任务
+//   会在 IO 线程看到 closed 后被丢弃，既不会悬空，也不会漏 fd。
+//   （另一种做法是"引用计数 + 延后关闭队列"，本质相同；shared_ptr 更直接、复用标准库。）
+// 线程约定（很重要）：
+//   - 可变字段（wbuf/rbuf/parser/pending_reqs/in_flight/want_write/...）只允许 IO 线程碰；
+//   - worker 线程只读 owner（不可变）并通过它 post 响应，不读其它字段；
+//   - closed 由 IO 线程写、IO 线程在消费任务时检查（worker 不读它）。
 struct Conn {
     int fd = -1;
+    SubReactor* owner = nullptr;   // 宿主 reactor（worker 投递响应用，构造后不再改变）
 
-    // 读缓冲：recv 到的数据先落这里；解析器边读边消费（半包剩下的部分留在 parser 内部状态里）
+    // 读缓冲：recv 到的数据先落这里；解析器边读边消费
     Buffer rbuf;
-    // 写缓冲：响应先 append 到这里，再尽量 flush；EAGAIN 时剩下的留在这里等 EPOLLOUT
+    // 写缓冲：已算好的响应先 append 到这里，再尽量 flush；EAGAIN 时剩下的等 EPOLLOUT
     Buffer wbuf;
     // 是否已经通过 EPOLL_CTL_MOD 打开了 EPOLLOUT（避免重复 MOD，注销时也据此判断）
     bool want_write = false;
     // P1：对端已半关闭（recv 返回 0）。已收到的请求照常处理，响应发完后再 close
     bool peer_closed = false;
-    // 这个响应发完就关闭连接（Connection: close，或请求非法/过大）
+    // 这个响应发完就关闭连接（Connection: close，或请求非法/过大/被背压）
     bool close_after_flush = false;
+    // 连接已关闭（IO 线程写；worker 的任务被 IO 线程消费时据此丢弃）
+    bool closed = false;
+    // 是否已经把这条连接的一个请求交给线程池（保证同一连接串行处理，响应顺序不乱）
+    bool in_flight = false;
+    // 已解析、等待交给 worker 的请求队列（粘包/流水线时可能 >1，按到达顺序处理）
+    std::deque<HttpRequest> pending_reqs;
     // 最后一次成功收发的时间（毫秒），T4 定时器据此剔除空闲连接
     int64_t last_active_ms = 0;
 
-    // 每连接一个增量解析器：T2 起请求可能半包到达，解析状态必须跟着连接走
+    // 每连接一个增量解析器：请求可能半包到达，解析状态必须跟着连接走
     HttpParser parser;
 
     Conn(int fd_, int64_t created_ms) : fd(fd_), last_active_ms(created_ms) {}
     Conn(const Conn&) = delete;
     Conn& operator=(const Conn&) = delete;
 
-    // RAII：从连接表里 erase 就关闭 fd，避免"忘了 close"导致的 fd 泄漏
+    // 兜底：正常情况下 close_conn 会先 close(fd) 并把 fd 置 -1，这里只处理异常路径
     ~Conn() {
         if (fd >= 0) ::close(fd);
     }

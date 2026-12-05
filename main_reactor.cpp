@@ -60,10 +60,10 @@ int setnonblocking(int fd){
 }
 
 int main(int argc,char *argv[]){
-    if (argc < 2 || argc > 3) {
-        fprintf(stderr, "Usage: %s <port> [response_bytes, 默认 102]\n", argv[0]);
-        fprintf(stderr, "  response_bytes = 整个 HTTP 响应的字节数（头+体），最小 102；\n");
-        fprintf(stderr, "  T1 对照实验用：102 / 65536 / 1048576\n");
+    if (argc < 2 || argc > 4) {
+        fprintf(stderr, "Usage: %s <port> [response_bytes=102] [biz_sleep_us=0]\n", argv[0]);
+        fprintf(stderr, "  response_bytes = GET / 固定响应的总字节数（头+体），最小 102；\n");
+        fprintf(stderr, "  biz_sleep_us  = 业务里模拟的耗时（微秒，T3 压测对比用，默认 0）\n");
         return 1;
     }
     int port=atoi(argv[1]);
@@ -72,7 +72,7 @@ int main(int argc,char *argv[]){
         return 1;
     }
     long resp_arg = 102;
-    if (argc == 3) {
+    if (argc >= 3) {
         char* end = nullptr;
         errno = 0;
         long v = strtol(argv[2], &end, 10);
@@ -81,6 +81,18 @@ int main(int argc,char *argv[]){
             return 1;
         }
         resp_arg = v;
+    }
+    // T3 压测用：业务里模拟耗时（微秒）。0 = 关闭；压测对比时用 1000（1ms）。
+    int biz_sleep_us = 0;
+    if (argc == 4) {
+        char* end = nullptr;
+        errno = 0;
+        long v = strtol(argv[3], &end, 10);
+        if (errno != 0 || end == argv[3] || *end != '\0' || v < 0 || v > 1000000) {
+            fprintf(stderr, "invalid biz_sleep_us: %s（允许 0~1000000）\n", argv[3]);
+            return 1;
+        }
+        biz_sleep_us = static_cast<int>(v);
     }
     if (resp_arg < 102) {
         fprintf(stderr, "response_bytes 至少 102（89 字节头 + 13 字节 body）\n");
@@ -99,6 +111,21 @@ int main(int argc,char *argv[]){
            kUseWriteBuf ? "写缓冲+EPOLLOUT" : "旧实现(send_all忙等)",
            head_len + body_len, head_len, body_len);
     printf("路由：GET /、其他路径 404、POST /echo；写缓冲上限 %zu 字节\n", kWriteHighWater);
+
+    // ===== T3：线程池（业务 worker 线程）=====
+    // 线程数选择依据：T3 的业务里含等待（用 sleep 模拟），属于 IO 密集型 → 2N（N = 逻辑核数）；
+    // 如果业务是纯 CPU 密集，应该用 N+1（多留 1 个是为了个别线程缺页/调度时仍有线程可跑）。
+    unsigned hw = std::thread::hardware_concurrency();
+    if (hw == 0) hw = 4;
+    std::size_t worker_count = static_cast<std::size_t>(hw) * 2;
+    if (worker_count > 64) worker_count = 64;   // 上限保护：避免核数很多时线程爆炸
+    if (worker_count < 2) worker_count = 2;
+    const bool trace = (getenv("MINIWEB_TRACE") != nullptr);
+    ThreadPool pool(worker_count, 4096);
+    printf("T3 模式=%s  线程池 workers=%zu（hardware_concurrency=%u，IO 密集 2N）队列上限=%zu\n",
+           kInlineBiz ? "内联业务(对照组)" : "线程池+eventfd 投递",
+           pool.worker_count(), hw, pool.max_queue());
+    printf("业务模拟耗时=%d us%s\n", biz_sleep_us, trace ? "   trace=on" : "");
 
     int listen_fd=socket(AF_INET,SOCK_STREAM,0);
     if(listen_fd==-1){
@@ -158,7 +185,7 @@ int main(int argc,char *argv[]){
     std::vector<SubReactor*> reactors;
     std::vector<std::thread> threads;
     for(int i=0;i<4;i++){
-        SubReactor* reactor=new SubReactor(fixed_body);
+        SubReactor* reactor=new SubReactor(fixed_body, &pool, biz_sleep_us, i, trace);
         reactors.push_back(reactor);
         threads.emplace_back([reactor](){
             reactor->loop();
